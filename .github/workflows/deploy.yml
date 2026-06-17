@@ -1,0 +1,89 @@
+name: Deploy Meeting Machine
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'meeting-machine/**'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+    env:
+      PROJECT_ID: boost-agent-shaul-v7
+      REGION: us-central1
+      SERVICE: meeting-machine
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: 'projects/45358226626/locations/global/workloadIdentityPools/github-pool-v2/providers/github-provider-v2'
+          service_account: 'deployer@boost-agents-496211.iam.gserviceaccount.com'
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Ensure Firestore + runtime perms
+        run: |
+          gcloud services enable firestore.googleapis.com run.googleapis.com artifactregistry.googleapis.com --project=$PROJECT_ID || true
+          # Create the default Firestore database (no-op if it already exists)
+          gcloud firestore databases create --location=nam5 --project=$PROJECT_ID || echo "Firestore DB already exists or creation skipped"
+          # Cloud Run's runtime (compute) SA needs Firestore access
+          NUM=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+          gcloud projects add-iam-policy-binding $PROJECT_ID \
+            --member="serviceAccount:${NUM}-compute@developer.gserviceaccount.com" \
+            --role="roles/datastore.user" --condition=None || true
+
+      - name: Ensure release secret
+        run: |
+          if ! gcloud secrets describe mm-release-secret --project=$PROJECT_ID &>/dev/null; then
+            printf '%s' "$(openssl rand -hex 32)" | gcloud secrets create mm-release-secret \
+              --data-file=- --replication-policy=automatic --project=$PROJECT_ID || true
+          fi
+          echo "RELEASE_SECRET=$(gcloud secrets versions access latest --secret=mm-release-secret --project=$PROJECT_ID 2>/dev/null || echo '')" >> $GITHUB_ENV
+
+      - name: Build and push image
+        run: |
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet || true
+          IMG="us-central1-docker.pkg.dev/$PROJECT_ID/agents/$SERVICE:${{ github.run_id }}"
+          docker build -t "$IMG" ./meeting-machine
+          docker push "$IMG"
+          echo "IMG=$IMG" >> $GITHUB_ENV
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: meeting-machine
+          region: us-central1
+          project_id: boost-agent-shaul-v7
+          image: ${{ env.IMG }}
+          flags: '--allow-unauthenticated --min-instances 1 --max-instances 1'
+          env_vars: |
+            GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+            GOOGLE_CLIENT_ID=${{ secrets.MM_GOOGLE_CLIENT_ID }}
+            GOOGLE_CLIENT_SECRET=${{ secrets.MM_GOOGLE_CLIENT_SECRET }}
+            MONDAY_API_TOKEN=${{ secrets.MONDAY_API_TOKEN }}
+            SLACK_BOT_TOKEN=${{ secrets.SLACK_BOT_TOKEN }}
+            SLACK_SIGNING_SECRET=${{ secrets.SLACK_SIGNING_SECRET }}
+            RELEASE_SECRET=${{ env.RELEASE_SECRET }}
+            INTERNAL_DOMAIN=@moveoboost.com
+            TIMEZONE=Asia/Jerusalem
+            NODE_ENV=production
+
+      - name: Set PUBLIC_URL and print
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          gcloud run services update $SERVICE --region=$REGION --project=$PROJECT_ID \
+            --update-env-vars "PUBLIC_URL=$URL" --quiet
+          echo "## ✦ Meeting Machine deployed" >> $GITHUB_STEP_SUMMARY
+          echo "**URL:** $URL" >> $GITHUB_STEP_SUMMARY
+          echo "**Redirect URI:** $URL/oauth/callback" >> $GITHUB_STEP_SUMMARY
+          echo "**Slack events:** $URL/slack/events" >> $GITHUB_STEP_SUMMARY
+          echo "**Connect link:** $URL/connect" >> $GITHUB_STEP_SUMMARY
