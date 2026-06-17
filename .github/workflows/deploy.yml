@@ -3,37 +3,41 @@ name: Deploy Meeting Machine
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'meeting-machine/**'
   workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    permissions:
-      contents: 'read'
-      id-token: 'write'
     env:
-      PROJECT_ID: boost-agent-shaul-v7
+      PROJECT_ID: meeting-machimes
       REGION: us-central1
       SERVICE: meeting-machine
+      REPO: meeting-machine
     steps:
       - uses: actions/checkout@v4
 
+      # Auth via a service-account key stored in the GCP_SA_KEY GitHub secret.
       - id: auth
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: 'projects/45358226626/locations/global/workloadIdentityPools/github-pool-v2/providers/github-provider-v2'
-          service_account: 'deployer@boost-agents-496211.iam.gserviceaccount.com'
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
 
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Ensure Firestore + runtime perms
+      - name: Ensure APIs, Artifact Registry, Firestore + runtime perms
         run: |
-          gcloud services enable firestore.googleapis.com run.googleapis.com artifactregistry.googleapis.com --project=$PROJECT_ID || true
-          # Create the default Firestore database (no-op if it already exists)
-          gcloud firestore databases create --location=nam5 --project=$PROJECT_ID || echo "Firestore DB already exists or creation skipped"
+          gcloud services enable \
+            firestore.googleapis.com run.googleapis.com artifactregistry.googleapis.com \
+            secretmanager.googleapis.com cloudbuild.googleapis.com --project=$PROJECT_ID || true
+          # Artifact Registry repo for the image (no-op if it already exists)
+          gcloud artifacts repositories create $REPO \
+            --repository-format=docker --location=$REGION \
+            --description="Meeting Machine images" --project=$PROJECT_ID \
+            || echo "Artifact Registry repo already exists"
+          # Default Firestore database (no-op if it already exists)
+          gcloud firestore databases create --location=nam5 --project=$PROJECT_ID \
+            || echo "Firestore DB already exists or creation skipped"
           # Cloud Run's runtime (compute) SA needs Firestore access
           NUM=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
           gcloud projects add-iam-policy-binding $PROJECT_ID \
@@ -50,9 +54,9 @@ jobs:
 
       - name: Build and push image
         run: |
-          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet || true
-          IMG="us-central1-docker.pkg.dev/$PROJECT_ID/agents/$SERVICE:${{ github.run_id }}"
-          docker build -t "$IMG" ./meeting-machine
+          gcloud auth configure-docker $REGION-docker.pkg.dev --quiet || true
+          IMG="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$SERVICE:${{ github.run_id }}"
+          docker build -t "$IMG" .
           docker push "$IMG"
           echo "IMG=$IMG" >> $GITHUB_ENV
 
@@ -62,7 +66,7 @@ jobs:
         with:
           service: meeting-machine
           region: us-central1
-          project_id: boost-agent-shaul-v7
+          project_id: meeting-machimes
           image: ${{ env.IMG }}
           flags: '--allow-unauthenticated --min-instances 1 --max-instances 1'
           env_vars: |
@@ -84,6 +88,6 @@ jobs:
             --update-env-vars "PUBLIC_URL=$URL" --quiet
           echo "## ✦ Meeting Machine deployed" >> $GITHUB_STEP_SUMMARY
           echo "**URL:** $URL" >> $GITHUB_STEP_SUMMARY
-          echo "**Redirect URI:** $URL/oauth/callback" >> $GITHUB_STEP_SUMMARY
-          echo "**Slack events:** $URL/slack/events" >> $GITHUB_STEP_SUMMARY
-          echo "**Connect link:** $URL/connect" >> $GITHUB_STEP_SUMMARY
+          echo "**Redirect URI (add to Google OAuth client):** $URL/oauth/callback" >> $GITHUB_STEP_SUMMARY
+          echo "**Slack events URL:** $URL/slack/events" >> $GITHUB_STEP_SUMMARY
+          echo "**Connect link (share with teammates):** $URL/connect" >> $GITHUB_STEP_SUMMARY
